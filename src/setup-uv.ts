@@ -5,9 +5,15 @@ import * as exec from "@actions/exec";
 import { restoreCache } from "./cache/restore-cache";
 import {
   downloadVersion,
+  getIntrinsicChecksum,
   tryGetFromToolCache,
 } from "./download/download-version";
-import { STATE_UV_PATH, STATE_UV_VERSION } from "./utils/constants";
+import { getArtifact } from "./download/manifest";
+import {
+  STATE_UV_PATH,
+  STATE_UV_VERSION,
+  TOOL_CACHE_NAME,
+} from "./utils/constants";
 import { CacheLocalSource, loadInputs, type SetupInputs } from "./utils/inputs";
 import * as log from "./utils/logging";
 import {
@@ -18,7 +24,10 @@ import {
 } from "./utils/platforms";
 import { setupPythonArch } from "./utils/python-arch";
 import { getPythonRuntimeId } from "./utils/python-runtime";
-import { resolveUvVersion } from "./version/resolve";
+import {
+  resolveUvVersion,
+  warnIfUvVersionPredatesEmudhraFix,
+} from "./version/resolve";
 
 const sourceDir = __dirname;
 
@@ -87,6 +96,8 @@ async function run(): Promise<void> {
       throw new Error(`Unsupported architecture: ${process.arch}`);
     }
     const setupResult = await setupUv(inputs, platform, arch);
+    warnIfUvVersionPredatesEmudhraFix(setupResult.version);
+
     const uvPath = path.join(
       setupResult.uvDir,
       process.platform === "win32" ? "uv.exe" : "uv",
@@ -140,14 +151,31 @@ async function setupUv(
   platform: Platform,
   arch: Architecture,
 ): Promise<{ uvDir: string; version: string }> {
-  const resolvedVersion = await resolveUvVersion({
-    manifestFile: inputs.manifestFile,
-    resolutionStrategy: inputs.resolutionStrategy,
-    version: inputs.version,
-    versionFile: inputs.versionFile,
-    workingDirectory: inputs.workingDirectory,
-  });
-  const toolCacheResult = tryGetFromToolCache(arch, resolvedVersion);
+  const { manifestSource } = inputs;
+  const resolvedVersion = await resolveUvVersion(
+    {
+      resolutionStrategy: inputs.resolutionStrategy,
+      version: inputs.version,
+      versionFile: inputs.versionFile,
+      workingDirectory: inputs.workingDirectory,
+    },
+    manifestSource,
+  );
+  let checksum = inputs.checksum;
+  let toolCacheName = TOOL_CACHE_NAME;
+  if (inputs.requireChecksums) {
+    checksum = getIntrinsicChecksum(
+      `${arch}-${platform}-${resolvedVersion}`,
+      inputs.checksum,
+    );
+    // A regular tool-cache entry may have been verified using a manifest checksum.
+    toolCacheName = `${TOOL_CACHE_NAME}-${checksum}`;
+  }
+  const toolCacheResult = tryGetFromToolCache(
+    arch,
+    resolvedVersion,
+    toolCacheName,
+  );
   if (toolCacheResult.installedPath) {
     log.info(`Found uv in tool-cache for ${toolCacheResult.version}`);
     return {
@@ -156,14 +184,36 @@ async function setupUv(
     };
   }
 
+  const artifact = await getArtifact(
+    resolvedVersion,
+    arch,
+    platform,
+    manifestSource,
+  );
+  if (artifact === undefined) {
+    const target = `version ${resolvedVersion}, arch ${arch}, platform ${platform}`;
+    throw new Error(
+      manifestSource.custom
+        ? `manifest-file does not contain ${target}.`
+        : `Could not find artifact for ${target} in ${manifestSource.url} .`,
+    );
+  }
+
+  // An explicit manifest's checksum takes precedence over the bundled table,
+  // but never over a checksum input or the checksum required above.
+  if (manifestSource.custom) {
+    checksum = checksum || artifact.checksum;
+  }
+
   const downloadResult = await downloadVersion(
     platform,
     arch,
     resolvedVersion,
-    inputs.checksum,
+    artifact,
+    checksum,
     inputs.githubToken,
-    inputs.manifestFile,
     inputs.downloadFromAstralMirror,
+    toolCacheName,
   );
 
   return {
